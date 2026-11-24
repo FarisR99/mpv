@@ -35,7 +35,6 @@ struct priv {
     unsigned last_sync_refresh_count;
     int64_t last_sync_qpc_time;
     int64_t vsync_duration_qpc;
-    int64_t last_submit_qpc;
 
     struct mp_dxgi_factory_ctx dxgi_ctx;
 };
