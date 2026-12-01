@@ -112,10 +112,25 @@ bool gl_read_fbo_contents(GL *gl, int fbo, int dir, GLenum format, GLenum type,
     gl->PixelStorei(GL_PACK_ALIGNMENT, 1);
     if (gl->ReadBuffer)
         gl->ReadBuffer(obj);
-    // reading by line allows flipping, and avoids stride-related trouble
-    int y1 = dir > 0 ? 0 : h;
-    for (int y = 0; y < h; y++)
-        gl->ReadPixels(0, y, w, 1, format, type, dst + (y1 + dir * y) * dst_stride);
+    // Read the whole image at once when no flip is needed and the stride can
+    // be expressed; one call per line is much slower on some drivers (ANGLE
+    // copies and maps a staging texture for every call).
+    int bpp = gl_bytes_per_pixel(format, type);
+    bool row_length = gl->mpgl_caps & MPGL_CAP_ROW_LENGTH;
+    if (dir > 0 && bpp > 0 && dst_stride % bpp == 0 &&
+        (dst_stride == w * bpp || row_length))
+    {
+        if (row_length)
+            gl->PixelStorei(GL_PACK_ROW_LENGTH, dst_stride / bpp);
+        gl->ReadPixels(0, 0, w, h, format, type, dst);
+        if (row_length)
+            gl->PixelStorei(GL_PACK_ROW_LENGTH, 0);
+    } else {
+        // reading by line allows flipping, and avoids stride-related trouble
+        int y1 = dir > 0 ? 0 : h;
+        for (int y = 0; y < h; y++)
+            gl->ReadPixels(0, y, w, 1, format, type, dst + (y1 + dir * y) * dst_stride);
+    }
     gl->PixelStorei(GL_PACK_ALIGNMENT, 4);
     gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
     return true;
