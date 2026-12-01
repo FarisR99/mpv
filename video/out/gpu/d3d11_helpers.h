@@ -35,6 +35,10 @@ struct d3d11_device_opts {
     // Enable the debug layer (D3D11_CREATE_DEVICE_DEBUG)
     bool debug;
 
+    // Request D3D11_CREATE_DEVICE_VIDEO_SUPPORT, as FFmpeg's D3D11VA frames
+    // need. Falls back to a device without it if that fails.
+    bool video_support;
+
     // Allow a software (WARP) adapter. Note, sometimes a software adapter will
     // be used even when allow_warp is false. This is because, on Windows 8 and
     // up, if there are no hardware adapters, Windows will pretend the WARP

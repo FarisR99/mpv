@@ -52,6 +52,13 @@ struct offscreen_ctx {
                                      pl_tex planes[MP_MAX_PLANES]);
     int num_hw_layouts; // 0 means 1
 
+    // get_hw_frame for backends whose ra isn't libplacebo's (OpenGL): planes
+    // are render targets owned by the backend, valid until end_hw_frame,
+    // which the caller must call.
+    struct mp_image *(*get_hw_frame_ra)(struct offscreen_ctx *ctx, int imgfmt,
+                                        int w, int h,
+                                        struct ra_tex *planes[MP_MAX_PLANES]);
+
     // If set, called after rendering into the textures from get_hw_frame and
     // before destroying them, to hand the frame over to its consumer.
     void (*end_hw_frame)(struct offscreen_ctx *ctx);

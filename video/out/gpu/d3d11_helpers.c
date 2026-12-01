@@ -452,8 +452,8 @@ int mp_dxgi_validate_adapter(struct mp_log *log,
 }
 
 static HRESULT create_device(struct mp_log *log, IDXGIAdapter1 *adapter,
-                             bool warp, bool debug, int max_fl, int min_fl,
-                             ID3D11Device **dev)
+                             bool warp, bool debug, bool video, int max_fl,
+                             int min_fl, ID3D11Device **dev)
 {
     PFN_D3D11_CREATE_DEVICE pD3D11CreateDevice = get_D3D11CreateDevice();
     if (!pD3D11CreateDevice) {
@@ -471,6 +471,8 @@ static HRESULT create_device(struct mp_log *log, IDXGIAdapter1 *adapter,
     D3D_DRIVER_TYPE type = warp ? D3D_DRIVER_TYPE_WARP
                                 : D3D_DRIVER_TYPE_HARDWARE;
     UINT flags = debug ? D3D11_CREATE_DEVICE_DEBUG : 0;
+    if (video)
+        flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     return pD3D11CreateDevice((IDXGIAdapter *)adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : type,
                               NULL, flags, levels, levels_len, D3D11_SDK_VERSION, dev, NULL, NULL);
 }
@@ -497,6 +499,7 @@ bool mp_d3d11_create_present_device(struct mp_log *log,
                                     ID3D11Device **dev_out)
 {
     bool debug = opts->debug;
+    bool video = opts->video_support;
     bool warp = opts->force_warp;
     int max_fl = opts->max_feature_level;
     int min_fl = opts->min_feature_level;
@@ -523,7 +526,8 @@ bool mp_d3d11_create_present_device(struct mp_log *log,
         max_fl = max_fl ? max_fl : D3D_FEATURE_LEVEL_11_0;
         min_fl = min_fl ? min_fl : D3D_FEATURE_LEVEL_9_1;
 
-        hr = create_device(log, adapter, warp, debug, max_fl, min_fl, &dev);
+        hr = create_device(log, adapter, warp, debug, video, max_fl, min_fl,
+                           &dev);
 
         // Retry without debug, if SDK is not available
         if (debug && hr == DXGI_ERROR_SDK_COMPONENT_MISSING) {
@@ -534,6 +538,13 @@ bool mp_d3d11_create_present_device(struct mp_log *log,
 
         if (SUCCEEDED(hr))
             break;
+
+        if (video) {
+            mp_verbose(log, "Failed to create a device with video support, "
+                            "trying without\n");
+            video = false;
+            continue;
+        }
 
         // Trying to create a D3D_FEATURE_LEVEL_12_0 device on Windows 8.1 or
         // below will not succeed. Try an 11_1 device.

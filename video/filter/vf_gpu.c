@@ -313,6 +313,22 @@ static void end_hw_frame(struct offscreen_ctx *ctx)
         ctx->end_hw_frame(ctx);
 }
 
+// Allocate a hardware frame from the backend: its planes as libplacebo
+// textures, or with get_hw_frame_ra (OpenGL), as render targets in ra_planes.
+static struct mp_image *get_hw_frame(struct offscreen_ctx *ctx, int imgfmt,
+                                     int layout, int w, int h,
+                                     pl_tex planes[MP_MAX_PLANES],
+                                     struct ra_tex *ra_planes[MP_MAX_PLANES])
+{
+    for (int n = 0; n < MP_MAX_PLANES; n++) {
+        planes[n] = NULL;
+        ra_planes[n] = NULL;
+    }
+    if (ctx->get_hw_frame_ra)
+        return ctx->get_hw_frame_ra(ctx, imgfmt, w, h, ra_planes);
+    return ctx->get_hw_frame(ctx, imgfmt, layout, w, h, planes);
+}
+
 static struct ra_tex *create_target(struct ra *ra, int w, int h, bool yuv)
 {
     // YUV conversion samples the target; use 16 bits to avoid rounding
@@ -762,7 +778,8 @@ static int choose_sw_format(struct mp_filter *f, int w, int h)
 static int choose_hw_format(struct mp_filter *f, int w, int h)
 {
     struct priv *priv = f->priv;
-    if (!priv->opts->hw_output || !priv->ctx->get_hw_frame)
+    if (!priv->opts->hw_output ||
+        (!priv->ctx->get_hw_frame && !priv->ctx->get_hw_frame_ra))
         return 0;
 
     int candidates[] = {IMGFMT_NV12, IMGFMT_BGRA};
@@ -784,8 +801,9 @@ static int choose_hw_format(struct mp_filter *f, int w, int h)
     for (int n = 0; n < num_candidates; n++) {
         for (int layout = 0; layout < num_layouts; layout++) {
             pl_tex planes[MP_MAX_PLANES];
-            struct mp_image *img = priv->ctx->get_hw_frame(priv->ctx,
-                                        candidates[n], layout, w, h, planes);
+            struct ra_tex *ra_planes[MP_MAX_PLANES];
+            struct mp_image *img = get_hw_frame(priv->ctx, candidates[n],
+                                                layout, w, h, planes, ra_planes);
             if (!img)
                 continue;
             bool ok = encoding &&
@@ -1085,6 +1103,7 @@ static struct mp_image *gpu_render_frame(struct mp_filter *f, struct mp_image *i
     bool yuv = is_yuv_format(out_format);
 
     pl_tex planes[MP_MAX_PLANES] = {0};
+    struct ra_tex *ra_planes[MP_MAX_PLANES] = {0};
     struct ra_tex hw_target;
 #if HAVE_VF_GPU_NGX
     struct ra_tex ngx_target;
@@ -1092,17 +1111,21 @@ static struct mp_image *gpu_render_frame(struct mp_filter *f, struct mp_image *i
     struct ra_tex *fbo = priv->target;
     struct download_slot *slot = NULL;
     if (priv->hw_format) {
-        res = priv->ctx->get_hw_frame(priv->ctx, priv->hw_format,
-                                      priv->hw_layout, w, h, planes);
+        res = get_hw_frame(priv->ctx, priv->hw_format, priv->hw_layout, w, h,
+                           planes, ra_planes);
         if (!res)
             goto done;
     }
 
     if (priv->hw_format == IMGFMT_BGRA) {
         // Render directly into the hardware frame.
-        if (!mppl_wrap_tex(ra, planes[0], &hw_target))
-            goto done;
-        fbo = &hw_target;
+        if (ra_planes[0]) {
+            fbo = ra_planes[0];
+        } else {
+            if (!mppl_wrap_tex(ra, planes[0], &hw_target))
+                goto done;
+            fbo = &hw_target;
+        }
     } else {
         // Each frame in flight has its own textures to download from, so that
         // rendering the next frame doesn't wait for the previous download.
@@ -1136,7 +1159,9 @@ static struct mp_image *gpu_render_frame(struct mp_filter *f, struct mp_image *i
 
 #if HAVE_GL
     if (yuv && ra_is_gl(ra)) {
-        if (!slot || !render_yuv_gl(f, out_format, slot->ra_planes))
+        struct ra_tex **dst = priv->hw_format ? ra_planes
+                            : slot ? slot->ra_planes : NULL;
+        if (!dst || !render_yuv_gl(f, out_format, dst))
             goto done;
     } else
 #endif
@@ -1148,10 +1173,11 @@ static struct mp_image *gpu_render_frame(struct mp_filter *f, struct mp_image *i
         // Submit the rendering without waiting for it. With D3D11 the consumer
         // (such as NVENC) uses the same device, so its reads are ordered after
         // these writes; with Vulkan, end_hw_frame signals the frame's
-        // semaphore for it. The AVHWFramesContext retains the texture until
-        // the consumer is done.
+        // semaphore for it; with ANGLE, end_hw_frame flushes. The
+        // AVHWFramesContext retains the texture until the consumer is done.
         end_hw_frame(priv->ctx);
-        pl_gpu_flush(ra_pl_get(ra));
+        if (ra_pl_get(ra))
+            pl_gpu_flush(ra_pl_get(ra));
         add_time(&priv->sync_ns, &priv->sync_max_ns, mp_time_ns() - sync_start);
         ok = true;
         goto done;
@@ -1398,9 +1424,11 @@ static struct mp_filter *gpu_create(struct mp_filter *parent, void *options)
         goto error;
     }
 
-    if (priv->opts->hw_output > 0 && !priv->ctx->get_hw_frame) {
-        MP_FATAL(f, "Hardware output requires api=d3d11 (with D3D hardware "
-                    "acceleration support) or api=vulkan.\n");
+    if (priv->opts->hw_output > 0 && !priv->ctx->get_hw_frame &&
+        !priv->ctx->get_hw_frame_ra)
+    {
+        MP_FATAL(f, "Hardware output requires api=d3d11 or api=angle (with D3D "
+                    "hardware acceleration support), or api=vulkan.\n");
         goto error;
     }
 

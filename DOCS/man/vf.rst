@@ -961,9 +961,11 @@ Available mpv-only filters are:
 
     ``hw-output=<auto|yes|no>``
         Output hardware frames instead of downloading rendered pixels to
-        system memory. Requires ``api=d3d11`` (with a build with D3D hardware
-        acceleration support), which outputs D3D11 frames, or ``api=vulkan``,
-        which outputs Vulkan frames. Other APIs reject ``yes``.
+        system memory. Requires ``api=d3d11`` or ``api=angle`` (with a build
+        with D3D hardware acceleration support), which output D3D11 frames, or
+        ``api=vulkan``, which outputs Vulkan frames. ``api=angle`` also needs
+        an ANGLE with ``EGL_ANGLE_image_d3d11_texture``. Other APIs reject
+        ``yes``.
 
         ``auto`` (default) enables this when encoding with an encoder that
         accepts the renderer's frames, such as ``--ovc=hevc_nvenc``, and
@@ -1002,8 +1004,8 @@ Available mpv-only filters are:
         rendered RGB. ``auto`` uses the first of ``nv12`` and ``bgra`` the
         encoder accepts.
 
-        ``api=d3d11`` supports ``nv12``, ``p010`` and ``bgra``. ``api=vulkan``
-        supports those and ``yuv444p10``.
+        ``api=d3d11`` and ``api=angle`` support ``nv12``, ``p010`` and
+        ``bgra``. ``api=vulkan`` supports those and ``yuv444p10``.
 
     ``sw-format=<auto|nv12|p010|yuv444p10|rgb>``
         Format of frames downloaded to system memory (default: auto).
