@@ -1011,8 +1011,8 @@ Available mpv-only filters are:
         ``nv12`` converts the rendered RGB to 4:2:0 YUV on the GPU as with
         ``hw-format=nv12``, which reduces the amount of data downloaded and
         avoids converting it in software. This requires an API that can
-        download into buffers, such as ``api=vulkan``, and an even output size;
-        otherwise RGB is used. ``rgb`` outputs the rendered RGB. ``auto`` uses
+        download into buffers, such as ``api=vulkan`` (not ``api=angle`` or
+        ``api=egl``), and an even output size; otherwise RGB is used. ``rgb`` outputs the rendered RGB. ``auto`` uses
         ``nv12`` when encoding with an encoder that accepts it, such as
         ``--ovc=hevc_nvenc``, and ``rgb`` otherwise. Encoders that only accept
         planar YUV, such as ``libx265``, can use ``nv12`` to convert in

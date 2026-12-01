@@ -38,6 +38,9 @@
 #include "video/out/aspect.h"
 #include "video/out/gpu/video.h"
 #include "video/out/placebo/ra_pl.h"
+#if HAVE_GL
+#include "video/out/opengl/ra_gl.h"
+#endif
 #include "video/out/placebo/utils.h"
 #include "video/out/vo.h"
 
@@ -124,6 +127,12 @@ struct download_slot {
     struct ra_tex *tex; // RGB output
     pl_tex planes[MP_MAX_PLANES]; // NV12 or P010 output
     pl_buf buf;
+#if HAVE_GL
+    // OpenGL: tex is read into a pixel pack buffer, and the fence signals
+    // when the read has finished.
+    GLuint gl_buf;
+    GLsync gl_sync;
+#endif
     struct mp_image *img; // waiting for the download to finish, or NULL
 };
 
@@ -152,6 +161,7 @@ struct priv {
     // Asynchronous software output: a ring of render targets downloaded into
     // persistent buffers, read back only once the next frames are submitted.
     bool async_download;
+    bool yuv_download; // the GPU can convert software output to YUV
     int sw_format; // format of software output
     struct download_slot slots[DOWNLOAD_DEPTH];
     int first_pending, num_pending;
@@ -327,11 +337,36 @@ static struct ra_tex *create_target(struct ra *ra, int w, int h, bool yuv)
     return ra_tex_create(ra, &params);
 }
 
-// Downloads are asynchronous if the GPU can download into buffers.
-static bool can_download_async(struct ra *ra)
+// libplacebo downloads are asynchronous if the GPU can download into buffers.
+// They also allow YUV output, which is converted with libplacebo.
+static bool can_download_pl_async(struct ra *ra)
 {
     pl_gpu gpu = ra_pl_get(ra);
     return gpu && gpu->limits.buf_transfer;
+}
+
+#if HAVE_GL
+// OpenGL downloads are asynchronous with pixel pack buffers and fences
+// (GL 3.0 or GLES 3.0). They are RGB only.
+static bool can_download_gl_async(struct ra *ra)
+{
+    if (!ra_is_gl(ra))
+        return false;
+    GL *gl = ra_gl_get(ra);
+    return (gl->es ? gl->es >= 300 : gl->version >= 300) &&
+           gl->FenceSync && gl->ClientWaitSync && gl->DeleteSync &&
+           gl->MapBufferRange && gl->UnmapBuffer && gl->BufferData;
+}
+#else
+static bool can_download_gl_async(struct ra *ra)
+{
+    return false;
+}
+#endif
+
+static bool can_download_async(struct ra *ra)
+{
+    return can_download_pl_async(ra) || can_download_gl_async(ra);
 }
 
 static void clear_pending(struct priv *priv)
@@ -349,6 +384,17 @@ static void destroy_slots(struct priv *priv)
         ra_tex_free(priv->ctx->ra, &slot->tex);
         destroy_planes(ra_pl_get(priv->ctx->ra), slot->planes);
         pl_buf_destroy(ra_pl_get(priv->ctx->ra), &slot->buf);
+#if HAVE_GL
+        if (ra_is_gl(priv->ctx->ra)) {
+            GL *gl = ra_gl_get(priv->ctx->ra);
+            if (slot->gl_sync)
+                gl->DeleteSync(slot->gl_sync);
+            slot->gl_sync = NULL;
+            if (slot->gl_buf)
+                gl->DeleteBuffers(1, &slot->gl_buf);
+            slot->gl_buf = 0;
+        }
+#endif
     }
 }
 
@@ -417,9 +463,90 @@ static int slot_layout(struct download_slot *slot, pl_tex tex[MP_MAX_PLANES],
     return num;
 }
 
+#if HAVE_GL
+static size_t gl_slot_row_pitch(struct download_slot *slot)
+{
+    return slot->tex->params.w * slot->tex->params.format->pixel_size;
+}
+
+// Start reading the slot's RGB texture into its pixel pack buffer.
+static bool gl_start_download(struct ra *ra, struct download_slot *slot)
+{
+    GL *gl = ra_gl_get(ra);
+    struct ra_tex *tex = slot->tex;
+    GLuint fbo = ra_gl_get_raw_fbo(ra, tex);
+    GLint internal_format;
+    GLenum format, type;
+    ra_gl_get_format(tex->params.format, &internal_format, &format, &type);
+    size_t size = gl_slot_row_pitch(slot) * tex->params.h;
+    if (!fbo || !tex->params.format->pixel_size)
+        return false;
+
+    if (!slot->gl_buf) {
+        gl->GenBuffers(1, &slot->gl_buf);
+        gl->BindBuffer(GL_PIXEL_PACK_BUFFER, slot->gl_buf);
+        gl->BufferData(GL_PIXEL_PACK_BUFFER, size, NULL, GL_STREAM_READ);
+    } else {
+        gl->BindBuffer(GL_PIXEL_PACK_BUFFER, slot->gl_buf);
+    }
+
+    gl->BindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gl->PixelStorei(GL_PACK_ALIGNMENT, 1);
+    gl->ReadPixels(0, 0, tex->params.w, tex->params.h, format, type, NULL);
+    gl->PixelStorei(GL_PACK_ALIGNMENT, 4);
+    gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
+    // Unbind it, so that other reads go to client memory again.
+    gl->BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    if (slot->gl_sync)
+        gl->DeleteSync(slot->gl_sync);
+    slot->gl_sync = gl->FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    // Start the rendering and read without waiting for them.
+    gl->Flush();
+    return slot->gl_sync;
+}
+
+// Wait for the slot's read and copy it to the slot's image.
+static bool gl_finish_download(struct ra *ra, struct download_slot *slot)
+{
+    GL *gl = ra_gl_get(ra);
+    struct mp_image *img = slot->img;
+    size_t row_pitch = gl_slot_row_pitch(slot);
+    int rows = slot->tex->params.h;
+
+    if (!slot->gl_sync)
+        return false;
+    GLenum res;
+    do {
+        res = gl->ClientWaitSync(slot->gl_sync, GL_SYNC_FLUSH_COMMANDS_BIT,
+                                 1000000000);
+    } while (res == GL_TIMEOUT_EXPIRED);
+    gl->DeleteSync(slot->gl_sync);
+    slot->gl_sync = NULL;
+    if (res != GL_ALREADY_SIGNALED && res != GL_CONDITION_SATISFIED)
+        return false;
+
+    gl->BindBuffer(GL_PIXEL_PACK_BUFFER, slot->gl_buf);
+    const uint8_t *data = gl->MapBufferRange(GL_PIXEL_PACK_BUFFER, 0,
+                                             row_pitch * rows, GL_MAP_READ_BIT);
+    if (data) {
+        for (int y = 0; y < rows; y++)
+            memcpy(img->planes[0] + y * img->stride[0], data + y * row_pitch,
+                   row_pitch);
+        gl->UnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    }
+    gl->BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    return data;
+}
+#endif
+
 // Start downloading the slot's textures into its buffer.
 static bool start_download(struct ra *ra, struct download_slot *slot)
 {
+#if HAVE_GL
+    if (ra_is_gl(ra))
+        return gl_start_download(ra, slot);
+#endif
     pl_gpu gpu = ra_pl_get(ra);
     pl_tex tex[MP_MAX_PLANES];
     size_t offset[MP_MAX_PLANES + 1];
@@ -453,6 +580,10 @@ static bool start_download(struct ra *ra, struct download_slot *slot)
 // Wait for the slot's download and copy it to the slot's image.
 static bool finish_download(struct ra *ra, struct download_slot *slot)
 {
+#if HAVE_GL
+    if (ra_is_gl(ra))
+        return gl_finish_download(ra, slot);
+#endif
     pl_gpu gpu = ra_pl_get(ra);
     struct mp_image *img = slot->img;
     pl_tex tex[MP_MAX_PLANES];
@@ -491,14 +622,14 @@ static int choose_sw_format(struct mp_filter *f, int w, int h)
         return fmt;
 
     bool odd_420 = (w % 2 || h % 2) && !is_444_format(fmt);
-    if (!priv->async_download || odd_420) {
+    if (!priv->yuv_download || odd_420) {
         if (want_truehdr(priv)) {
             MP_ERR(f, "TrueHDR requires an even output size.\n");
             return 0;
         }
         if (fmt)
-            MP_WARN(f, "%s output requires buffer downloads (such as with "
-                    "api=vulkan)%s; using RGB.\n",
+            MP_WARN(f, "%s output requires libplacebo buffer downloads (such "
+                    "as with api=vulkan)%s; using RGB.\n",
                     mp_imgfmt_to_name(fmt), odd_420 ? " and an even size" : "");
         return IMGFMT_RGB0;
     }
@@ -743,6 +874,7 @@ static struct mp_image *gpu_render_frame(struct mp_filter *f, struct mp_image *i
                        mp_imgfmt_to_name(priv->hw_format));
         } else {
             priv->async_download = can_download_async(ra);
+            priv->yuv_download = can_download_pl_async(ra);
             priv->sw_format = choose_sw_format(f, w, h);
             if (!priv->sw_format)
                 goto done;
