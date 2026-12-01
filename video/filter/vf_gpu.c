@@ -36,6 +36,7 @@
 #include "video/img_format.h"
 #include "video/mp_image_pool.h"
 #include "video/out/aspect.h"
+#include "video/out/gpu/shader_cache.h"
 #include "video/out/gpu/video.h"
 #include "video/out/placebo/ra_pl.h"
 #if HAVE_GL
@@ -128,8 +129,9 @@ struct download_slot {
     pl_tex planes[MP_MAX_PLANES]; // NV12 or P010 output
     pl_buf buf;
 #if HAVE_GL
-    // OpenGL: tex is read into a pixel pack buffer, and the fence signals
-    // when the read has finished.
+    // OpenGL: tex (RGB) or ra_planes (NV12 or P010) are read into a pixel
+    // pack buffer, and the fence signals when the read has finished.
+    struct ra_tex *ra_planes[MP_MAX_PLANES];
     GLuint gl_buf;
     GLsync gl_sync;
 #endif
@@ -173,9 +175,10 @@ struct priv {
     struct vf_gpu_ngx *ngx;
 #endif
 
-    // Converts RGB to YUV hardware output.
+    // Converts RGB to YUV output: libplacebo, or mpv's shaders with OpenGL.
     pl_log yuv_log;
     pl_renderer yuv_renderer;
+    struct gl_shader_cache *yuv_sc;
     struct pl_color_repr yuv_repr;
     bool restore_subs_in_filter;
     bool prev_subs_in_filter;
@@ -357,8 +360,63 @@ static bool can_download_gl_async(struct ra *ra)
            gl->FenceSync && gl->ClientWaitSync && gl->DeleteSync &&
            gl->MapBufferRange && gl->UnmapBuffer && gl->BufferData;
 }
+
+// The format of plane n of NV12 or P010 output: R and RG, 8 or 16 bits.
+static const struct ra_format *gl_yuv_plane_format(struct ra *ra, int imgfmt,
+                                                   int n)
+{
+    return ra_find_unorm_format(ra, imgfmt == IMGFMT_NV12 ? 1 : 2, n + 1);
+}
+
+// OpenGL can convert to NV12 or P010 if both planes' formats are renderable
+// and can be read back in their own format, which GLES only guarantees for
+// RGBA: it has to be the implementation's color read format.
+static bool gl_yuv_supported(struct ra *ra, int imgfmt)
+{
+    if (imgfmt != IMGFMT_NV12 && imgfmt != IMGFMT_P010)
+        return false;
+    if (!can_download_gl_async(ra))
+        return false;
+
+    GL *gl = ra_gl_get(ra);
+    bool ok = true;
+    for (int n = 0; n < 2 && ok; n++) {
+        const struct ra_format *fmt = gl_yuv_plane_format(ra, imgfmt, n);
+        if (!fmt || !fmt->renderable || fmt->pixel_size != fmt->num_components *
+                                        (imgfmt == IMGFMT_NV12 ? 1 : 2))
+            return false;
+        struct ra_tex *tex = ra_tex_create(ra, &(struct ra_tex_params) {
+            .dimensions = 2,
+            .w = 2,
+            .h = 2,
+            .d = 1,
+            .format = fmt,
+            .render_dst = true,
+            .downloadable = true,
+        });
+        if (!tex)
+            return false;
+        GLint internal_format, read_format = 0, read_type = 0;
+        GLenum format, type;
+        ra_gl_get_format(fmt, &internal_format, &format, &type);
+        gl->BindFramebuffer(GL_FRAMEBUFFER, ra_gl_get_raw_fbo(ra, tex));
+        if (gl->es) {
+            gl->GetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &read_format);
+            gl->GetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &read_type);
+            ok = read_format == format && read_type == type;
+        }
+        gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
+        ra_tex_free(ra, &tex);
+    }
+    return ok;
+}
 #else
 static bool can_download_gl_async(struct ra *ra)
+{
+    return false;
+}
+
+static bool gl_yuv_supported(struct ra *ra, int imgfmt)
 {
     return false;
 }
@@ -387,6 +445,8 @@ static void destroy_slots(struct priv *priv)
 #if HAVE_GL
         if (ra_is_gl(priv->ctx->ra)) {
             GL *gl = ra_gl_get(priv->ctx->ra);
+            for (int i = 0; i < MP_MAX_PLANES; i++)
+                ra_tex_free(priv->ctx->ra, &slot->ra_planes[i]);
             if (slot->gl_sync)
                 gl->DeleteSync(slot->gl_sync);
             slot->gl_sync = NULL;
@@ -416,6 +476,26 @@ static bool init_slot(struct priv *priv, struct download_slot *slot, int w, int 
             slot->tex = create_target(ra, w, h, false);
         return slot->tex;
     }
+
+#if HAVE_GL
+    if (ra_is_gl(ra)) {
+        // NV12/P010: Y and interleaved half-size CbCr.
+        for (int n = 0; n < 2 && !slot->ra_planes[n]; n++) {
+            slot->ra_planes[n] = ra_tex_create(ra, &(struct ra_tex_params) {
+                .dimensions = 2,
+                .w = w >> n,
+                .h = h >> n,
+                .d = 1,
+                .format = gl_yuv_plane_format(ra, priv->sw_format, n),
+                .render_dst = true,
+                .downloadable = true,
+            });
+            if (!slot->ra_planes[n])
+                return false;
+        }
+        return true;
+    }
+#endif
 
     // NV12/P010: Y and interleaved half-size CbCr. 4:4:4: Y, Cb and Cr.
     bool yuv444 = is_444_format(priv->sw_format);
@@ -464,35 +544,60 @@ static int slot_layout(struct download_slot *slot, pl_tex tex[MP_MAX_PLANES],
 }
 
 #if HAVE_GL
-static size_t gl_slot_row_pitch(struct download_slot *slot)
+// Return the slot's textures to read, and the offset of each in the buffer.
+static int gl_slot_layout(struct download_slot *slot,
+                          struct ra_tex *tex[MP_MAX_PLANES],
+                          size_t offset[MP_MAX_PLANES + 1])
 {
-    return slot->tex->params.w * slot->tex->params.format->pixel_size;
+    int num = 0;
+    if (slot->tex) {
+        tex[num++] = slot->tex;
+    } else {
+        while (num < MP_MAX_PLANES && slot->ra_planes[num]) {
+            tex[num] = slot->ra_planes[num];
+            num++;
+        }
+    }
+
+    offset[0] = 0;
+    for (int n = 0; n < num; n++) {
+        size_t size = tex[n]->params.w * tex[n]->params.format->pixel_size *
+                      tex[n]->params.h;
+        offset[n + 1] = MP_ALIGN_UP(offset[n] + size, 4096);
+    }
+    return num;
 }
 
-// Start reading the slot's RGB texture into its pixel pack buffer.
+// Start reading the slot's textures into its pixel pack buffer.
 static bool gl_start_download(struct ra *ra, struct download_slot *slot)
 {
     GL *gl = ra_gl_get(ra);
-    struct ra_tex *tex = slot->tex;
-    GLuint fbo = ra_gl_get_raw_fbo(ra, tex);
-    GLint internal_format;
-    GLenum format, type;
-    ra_gl_get_format(tex->params.format, &internal_format, &format, &type);
-    size_t size = gl_slot_row_pitch(slot) * tex->params.h;
-    if (!fbo || !tex->params.format->pixel_size)
+    struct ra_tex *tex[MP_MAX_PLANES];
+    size_t offset[MP_MAX_PLANES + 1];
+    int num = gl_slot_layout(slot, tex, offset);
+    if (!num)
         return false;
 
     if (!slot->gl_buf) {
         gl->GenBuffers(1, &slot->gl_buf);
         gl->BindBuffer(GL_PIXEL_PACK_BUFFER, slot->gl_buf);
-        gl->BufferData(GL_PIXEL_PACK_BUFFER, size, NULL, GL_STREAM_READ);
+        gl->BufferData(GL_PIXEL_PACK_BUFFER, offset[num], NULL, GL_STREAM_READ);
     } else {
         gl->BindBuffer(GL_PIXEL_PACK_BUFFER, slot->gl_buf);
     }
 
-    gl->BindFramebuffer(GL_FRAMEBUFFER, fbo);
     gl->PixelStorei(GL_PACK_ALIGNMENT, 1);
-    gl->ReadPixels(0, 0, tex->params.w, tex->params.h, format, type, NULL);
+    for (int n = 0; n < num; n++) {
+        GLuint fbo = ra_gl_get_raw_fbo(ra, tex[n]);
+        GLint internal_format;
+        GLenum format, type;
+        ra_gl_get_format(tex[n]->params.format, &internal_format, &format, &type);
+        if (!fbo || !tex[n]->params.format->pixel_size)
+            return false;
+        gl->BindFramebuffer(GL_FRAMEBUFFER, fbo);
+        gl->ReadPixels(0, 0, tex[n]->params.w, tex[n]->params.h, format, type,
+                       (void *)(uintptr_t)offset[n]);
+    }
     gl->PixelStorei(GL_PACK_ALIGNMENT, 4);
     gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
     // Unbind it, so that other reads go to client memory again.
@@ -511,8 +616,9 @@ static bool gl_finish_download(struct ra *ra, struct download_slot *slot)
 {
     GL *gl = ra_gl_get(ra);
     struct mp_image *img = slot->img;
-    size_t row_pitch = gl_slot_row_pitch(slot);
-    int rows = slot->tex->params.h;
+    struct ra_tex *tex[MP_MAX_PLANES];
+    size_t offset[MP_MAX_PLANES + 1];
+    int num = gl_slot_layout(slot, tex, offset);
 
     if (!slot->gl_sync)
         return false;
@@ -528,11 +634,13 @@ static bool gl_finish_download(struct ra *ra, struct download_slot *slot)
 
     gl->BindBuffer(GL_PIXEL_PACK_BUFFER, slot->gl_buf);
     const uint8_t *data = gl->MapBufferRange(GL_PIXEL_PACK_BUFFER, 0,
-                                             row_pitch * rows, GL_MAP_READ_BIT);
+                                             offset[num], GL_MAP_READ_BIT);
     if (data) {
-        for (int y = 0; y < rows; y++)
-            memcpy(img->planes[0] + y * img->stride[0], data + y * row_pitch,
-                   row_pitch);
+        for (int n = 0; n < num; n++) {
+            size_t row_pitch = tex[n]->params.w * tex[n]->params.format->pixel_size;
+            memcpy_pic(img->planes[n], data + offset[n], row_pitch,
+                       tex[n]->params.h, img->stride[n], row_pitch);
+        }
         gl->UnmapBuffer(GL_PIXEL_PACK_BUFFER);
     }
     gl->BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -622,14 +730,17 @@ static int choose_sw_format(struct mp_filter *f, int w, int h)
         return fmt;
 
     bool odd_420 = (w % 2 || h % 2) && !is_444_format(fmt);
-    if (!priv->yuv_download || odd_420) {
+    bool can_yuv = priv->yuv_download ||
+        (priv->async_download && gl_yuv_supported(priv->ctx->ra,
+                                                  fmt ? fmt : IMGFMT_NV12));
+    if (!can_yuv || odd_420) {
         if (want_truehdr(priv)) {
             MP_ERR(f, "TrueHDR requires an even output size.\n");
             return 0;
         }
         if (fmt)
-            MP_WARN(f, "%s output requires libplacebo buffer downloads (such "
-                    "as with api=vulkan)%s; using RGB.\n",
+            MP_WARN(f, "%s output isn't supported with this API%s; using "
+                    "RGB.\n",
                     mp_imgfmt_to_name(fmt), odd_420 ? " and an even size" : "");
         return IMGFMT_RGB0;
     }
@@ -703,6 +814,106 @@ static int choose_hw_format(struct mp_filter *f, int w, int h)
     return 0;
 }
 
+// The YUV output of imgfmt: BT.709, or BT.2020 for BT.2020 primaries, in
+// limited range.
+static struct pl_color_repr yuv_repr(int imgfmt, enum pl_color_primaries prim)
+{
+    int depth = imgfmt == IMGFMT_NV12 ? 8 : 10;
+    // P010 and yuv444p16 keep 10 bits in the high bits of each 16-bit sample,
+    // yuv444p10 in the low bits.
+    bool msb = imgfmt == IMGFMT_P010 || imgfmt == IMGFMT_YUV444P16;
+    return (struct pl_color_repr) {
+        .sys = prim == PL_COLOR_PRIM_BT_2020
+            ? PL_COLOR_SYSTEM_BT_2020_NC : PL_COLOR_SYSTEM_BT_709,
+        .levels = PL_COLOR_LEVELS_LIMITED,
+        .bits = {
+            .sample_depth = depth == 8 ? 8 : 16,
+            .color_depth = depth,
+            .bit_shift = msb ? 6 : 0,
+        },
+    };
+}
+
+#if HAVE_GL
+// Draw a pass over all of target from the source texture coordinates 0-1.
+static void draw_yuv_pass(struct gl_shader_cache *sc, struct ra_tex *target)
+{
+    static const struct ra_renderpass_input vao[] = {
+        {.name = "position", .type = RA_VARTYPE_FLOAT, .dim_v = 2, .dim_m = 1},
+        {.name = "texcoord", .type = RA_VARTYPE_FLOAT, .dim_v = 2, .dim_m = 1,
+         .offset = 2 * sizeof(float)},
+    };
+    // Two triangles covering the target: position, texcoord.
+    float verts[6][4] = {
+        {-1, -1, 0, 0}, {-1, 1, 0, 1}, {1, -1, 1, 0},
+        {1, -1, 1, 0}, {-1, 1, 0, 1}, {1, 1, 1, 1},
+    };
+    gl_sc_dispatch_draw(sc, target, true, vao, MP_ARRAY_SIZE(vao),
+                        sizeof(verts[0]), verts, MP_ARRAY_SIZE(verts));
+}
+
+// Convert the rendered RGB to NV12 or P010 with mpv's shaders, as render_yuv
+// does with libplacebo: limited range, chroma sited left (co-sited with the
+// left luma sample, centered vertically), filtered with a triangle filter.
+static bool render_yuv_gl(struct mp_filter *f, int imgfmt,
+                          struct ra_tex *planes[MP_MAX_PLANES])
+{
+    struct priv *priv = f->priv;
+    struct ra *ra = priv->ctx->ra;
+    if (!priv->yuv_sc)
+        priv->yuv_sc = gl_sc_create(ra, f->global, f->log);
+
+    const struct mp_image_params *params =
+        gl_video_get_target_params_ptr(priv->renderer);
+    priv->yuv_repr = yuv_repr(imgfmt, params->color.primaries);
+    bool bt2020 = priv->yuv_repr.sys == PL_COLOR_SYSTEM_BT_2020_NC;
+    float kr = bt2020 ? 0.2627f : 0.2126f, kb = bt2020 ? 0.0593f : 0.0722f;
+    float kg = 1.0f - kr - kb;
+    float y_coef[3] = {kr, kg, kb};
+    float cb_coef[3] = {-kr / (2 * (1 - kb)), -kg / (2 * (1 - kb)), 0.5f};
+    float cr_coef[3] = {0.5f, -kg / (2 * (1 - kr)), -kb / (2 * (1 - kr))};
+
+    // Limited range, in code values: scale and offset. The shader rounds to
+    // whole codes, then scales them to the plane format; P010 keeps its 10
+    // bits in the high bits of each 16-bit sample.
+    float codes = imgfmt == IMGFMT_NV12 ? 1 : 4;
+    float y_range[2] = {219 * codes, 16 * codes};
+    float c_range[2] = {224 * codes, 128 * codes};
+    float unit = imgfmt == IMGFMT_NV12 ? 1 / 255.0f : 64 / 65535.0f;
+
+    struct ra_tex *src = priv->target;
+    float src_pt[2] = {1.0f / src->params.w, 1.0f / src->params.h};
+    struct gl_shader_cache *sc = priv->yuv_sc;
+
+    gl_sc_uniform_texture(sc, "src", src);
+    gl_sc_uniform_vec3(sc, "y_coef", y_coef);
+    gl_sc_uniform_vec2(sc, "y_range", y_range);
+    gl_sc_uniform_f(sc, "unit", unit);
+    gl_sc_add(sc, "vec3 rgb = texture(src, texcoord).rgb;\n"
+                  "float y = round(dot(rgb, y_coef) * y_range.x + y_range.y);\n"
+                  "color = vec4(y * unit, 0.0, 0.0, 1.0);\n");
+    draw_yuv_pass(sc, planes[0]);
+
+    // Each chroma sample covers luma columns 2i-1, 2i, 2i+1 with weights
+    // 1/4, 1/2, 1/4 and rows 2j, 2j+1 equally: two bilinear taps, between
+    // columns 2i-1 and 2i, and between 2i and 2i+1.
+    gl_sc_uniform_texture(sc, "src", src);
+    gl_sc_uniform_vec2(sc, "src_pt", src_pt);
+    gl_sc_uniform_vec3(sc, "cb_coef", cb_coef);
+    gl_sc_uniform_vec3(sc, "cr_coef", cr_coef);
+    gl_sc_uniform_vec2(sc, "c_range", c_range);
+    gl_sc_uniform_f(sc, "unit", unit);
+    gl_sc_add(sc, "vec3 rgb = 0.5 * (texture(src, texcoord - vec2(src_pt.x, 0.0)).rgb"
+                  " + texture(src, texcoord).rgb);\n"
+                  "vec2 c = round(vec2(dot(rgb, cb_coef), dot(rgb, cr_coef))"
+                  " * c_range.x + c_range.y);\n"
+                  "color = vec4(c * unit, 0.0, 1.0);\n");
+    draw_yuv_pass(sc, planes[1]);
+
+    return !gl_sc_error_state(sc);
+}
+#endif
+
 // Convert the rendered RGB target to limited range YUV (NV12, P010 or 10-bit
 // 4:4:4) in the output planes. With TrueHDR, convert its output to HDR10
 // instead.
@@ -757,20 +968,7 @@ static bool render_yuv(struct mp_filter *f, int imgfmt,
         src.planes[0].texture = ra_pl_tex_get(priv->target);
 
     bool yuv444 = is_444_format(imgfmt);
-    int depth = imgfmt == IMGFMT_NV12 ? 8 : 10;
-    // P010 and yuv444p16 keep 10 bits in the high bits of each 16-bit sample,
-    // yuv444p10 in the low bits.
-    bool msb = imgfmt == IMGFMT_P010 || imgfmt == IMGFMT_YUV444P16;
-    priv->yuv_repr = (struct pl_color_repr) {
-        .sys = dst_color.primaries == PL_COLOR_PRIM_BT_2020
-            ? PL_COLOR_SYSTEM_BT_2020_NC : PL_COLOR_SYSTEM_BT_709,
-        .levels = PL_COLOR_LEVELS_LIMITED,
-        .bits = {
-            .sample_depth = depth == 8 ? 8 : 16,
-            .color_depth = depth,
-            .bit_shift = msb ? 6 : 0,
-        },
-    };
+    priv->yuv_repr = yuv_repr(imgfmt, dst_color.primaries);
     struct pl_frame dst = {
         .num_planes = 2,
         .planes = {
@@ -936,6 +1134,12 @@ static struct mp_image *gpu_render_frame(struct mp_filter *f, struct mp_image *i
     int flags = RENDER_FRAME_SUBS | RENDER_FRAME_VF_SUBS;
     gl_video_render_frame(priv->renderer, &frame, &(struct ra_fbo){fbo}, flags);
 
+#if HAVE_GL
+    if (yuv && ra_is_gl(ra)) {
+        if (!slot || !render_yuv_gl(f, out_format, slot->ra_planes))
+            goto done;
+    } else
+#endif
     if (yuv && !render_yuv(f, out_format, slot ? slot->planes : planes))
         goto done;
 
@@ -1140,6 +1344,7 @@ static void gpu_destroy(struct mp_filter *f)
         offscreen_ctx_set_current(priv->ctx, true);
 
         pl_renderer_destroy(&priv->yuv_renderer);
+        gl_sc_destroy(priv->yuv_sc);
 #if HAVE_VF_GPU_NGX
         vf_gpu_ngx_destroy(&priv->ngx);
 #endif

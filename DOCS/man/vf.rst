@@ -1011,15 +1011,16 @@ Available mpv-only filters are:
         ``nv12`` converts the rendered RGB to 4:2:0 YUV on the GPU as with
         ``hw-format=nv12``, which reduces the amount of data downloaded and
         avoids converting it in software. This requires an API that can
-        download into buffers, such as ``api=vulkan`` (not ``api=angle`` or
-        ``api=egl``), and an even output size; otherwise RGB is used. ``rgb`` outputs the rendered RGB. ``auto`` uses
+        download into buffers (``api=vulkan``, or ``api=angle`` and
+        ``api=egl`` with OpenGL 3.0 or OpenGL ES 3.0) and an even output size;
+        otherwise RGB is used. ``rgb`` outputs the rendered RGB. ``auto`` uses
         ``nv12`` when encoding with an encoder that accepts it, such as
         ``--ovc=hevc_nvenc``, and ``rgb`` otherwise. Encoders that only accept
         planar YUV, such as ``libx265``, can use ``nv12`` to convert in
         software from YUV rather than RGB. ``p010`` is the 10-bit equivalent
         of ``nv12``. ``yuv444p10`` converts to 10-bit 4:4:4 YUV, for encoders
-        such as ``libx265`` with ``--ovcopts=pix_fmt=yuv444p10le``; it also
-        requires an API that can download into buffers, but any output size.
+        such as ``libx265`` with ``--ovcopts=pix_fmt=yuv444p10le``; it
+        requires ``api=vulkan``, but works with any output size.
 
     ``truehdr=<yes|no>``
         Convert the rendered SDR video to HDR10 with NVIDIA RTX Video TrueHDR
