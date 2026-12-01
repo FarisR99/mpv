@@ -17,6 +17,7 @@
 
 #include "config.h"
 
+#include <d3d10.h>
 #include <dxgi.h>
 
 #include <libavcodec/avcodec.h>
@@ -179,6 +180,43 @@ AVBufferRef *d3d11_wrap_device_ref(ID3D11Device *device)
         av_buffer_unref(&device_ref);
 
     return device_ref;
+}
+
+// Create a pool of D3D11 frames (AVHWFramesContext) on device with the
+// AVPixelFormat sw_format, which a renderer on device can render into. The
+// device is made multithread protected, as the renderer and the frames'
+// consumer (such as an encoder) can use it from different threads.
+AVBufferRef *d3d11_create_render_frames(ID3D11Device *device, int sw_format,
+                                        int w, int h)
+{
+    ID3D10Multithread *multithread = NULL;
+    HRESULT hr = ID3D11Device_QueryInterface(device, &IID_ID3D10Multithread,
+                                             (void **)&multithread);
+    if (FAILED(hr))
+        return NULL;
+    ID3D10Multithread_SetMultithreadProtected(multithread, TRUE);
+    ID3D10Multithread_Release(multithread);
+
+    AVBufferRef *device_ref = d3d11_wrap_device_ref(device);
+    if (!device_ref)
+        return NULL;
+    AVBufferRef *pool = av_hwframe_ctx_alloc(device_ref);
+    av_buffer_unref(&device_ref);
+    if (!pool)
+        return NULL;
+
+    AVHWFramesContext *frames = (void *)pool->data;
+    frames->format = AV_PIX_FMT_D3D11;
+    frames->sw_format = sw_format;
+    frames->width = w;
+    frames->height = h;
+    // A dynamic pool gives each in-flight encoder frame a separate texture.
+    frames->initial_pool_size = 0;
+    AVD3D11VAFramesContext *d3d_frames = frames->hwctx;
+    d3d_frames->BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (av_hwframe_ctx_init(pool) < 0)
+        av_buffer_unref(&pool);
+    return pool;
 }
 
 static struct AVBufferRef *d3d11_create_standalone(struct mpv_global *global,

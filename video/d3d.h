@@ -39,4 +39,7 @@ struct IDirect3DDevice9;
 struct AVBufferRef *d3d11_wrap_device_ref(ID3D11Device *device);
 struct AVBufferRef *d3d9_wrap_device_ref(struct IDirect3DDevice9 *device);
 
+struct AVBufferRef *d3d11_create_render_frames(ID3D11Device *device,
+                                               int sw_format, int w, int h);
+
 #endif
