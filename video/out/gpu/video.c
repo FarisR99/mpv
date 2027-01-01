@@ -442,8 +442,7 @@ const struct m_sub_options gl_video_conf = {
         {"gpu-dumb-mode", OPT_CHOICE(dumb_mode,
             {"auto", 0}, {"yes", 1}, {"no", -1})},
         {"gamma-factor", OPT_FLOAT(gamma), M_RANGE(0.1, 2.0)},
-        {"gamma-auto", OPT_BOOL(gamma_auto),
-            .deprecation_message = "replacement: gamma-auto.lua"},
+        {"gamma-auto", OPT_REMOVED("Replaced by gamma-auto.lua")},
         {"target-prim", OPT_CHOICE_C(target_prim, pl_csp_prim_names)},
         {"target-trc", OPT_CHOICE_C(target_trc, pl_csp_trc_names)},
         {"target-peak", OPT_CHOICE(target_peak, {"auto", 0}),
@@ -692,11 +691,6 @@ static void uninit_rendering(struct gl_video *p)
     gl_video_reset_hooks(p);
 
     gl_sc_reset_error(p->sc);
-}
-
-bool gl_video_gamma_auto_enabled(struct gl_video *p)
-{
-    return p->opts.gamma_auto;
 }
 
 // Warning: profile.start must point to a ta allocation, and the function
@@ -1824,6 +1818,52 @@ void scaler_conf_merge(struct scaler_config *dst, const struct scaler_config *sr
         dst->window.function = src->window.function;
 }
 
+// Get the configured filter. Returns false if the scaler isn't based on one.
+static bool get_filter_kernel(const struct scaler_config *conf,
+                              struct filter_kernel *kernel)
+{
+    const struct filter_kernel *t_kernel = mp_find_filter_kernel(conf->kernel.function);
+    const struct filter_window *t_window = mp_find_filter_window(conf->window.function);
+    if (t_kernel) {
+        *kernel = *t_kernel;
+    } else {
+        const struct filter_window *window = mp_find_filter_window(conf->kernel.function);
+        if (!window)
+            return false;
+        *kernel = (struct filter_kernel) { .f = *window };
+    }
+
+    if (!t_window) {
+        // fall back to the scaler's default window if available
+        t_window = mp_find_filter_window(kernel->window);
+    }
+    if (t_window)
+        kernel->w = *t_window;
+
+    for (int n = 0; n < 2; n++) {
+        if (!isnan(conf->kernel.params[n]))
+            kernel->f.params[n] = conf->kernel.params[n];
+        if (!isnan(conf->window.params[n]))
+            kernel->w.params[n] = conf->window.params[n];
+    }
+
+    if (conf->kernel.blur > 0.0)
+        kernel->f.blur = conf->kernel.blur;
+    if (conf->window.blur > 0.0)
+        kernel->w.blur = conf->window.blur;
+
+    if (conf->kernel.taper > 0.0)
+        kernel->f.taper = conf->kernel.taper;
+    if (conf->window.taper > 0.0)
+        kernel->w.taper = conf->window.taper;
+
+    if (kernel->f.resizable && conf->radius > 0.0)
+        kernel->f.radius = conf->radius;
+
+    kernel->clamp = conf->clamp;
+    return true;
+}
+
 static void reinit_scaler(struct gl_video *p, struct scaler *scaler,
                           const struct scaler_config *conf,
                           double scale_factor,
@@ -1838,55 +1878,14 @@ static void reinit_scaler(struct gl_video *p, struct scaler *scaler,
 
     uninit_scaler(p, scaler);
 
-    struct filter_kernel bare_window;
-    const struct filter_kernel *t_kernel = mp_find_filter_kernel(conf->kernel.function);
-    const struct filter_window *t_window = mp_find_filter_window(conf->window.function);
-    if (!t_kernel) {
-        const struct filter_window *window = mp_find_filter_window(conf->kernel.function);
-        if (window) {
-            bare_window = (struct filter_kernel) { .f = *window };
-            t_kernel = &bare_window;
-        }
-    }
-
     scaler->conf = *conf;
     scaler->scale_factor = scale_factor;
     scaler->insufficient = false;
     scaler->initialized = true;
-    if (!t_kernel)
+    if (!get_filter_kernel(conf, &scaler->kernel_storage))
         return;
 
-    scaler->kernel_storage = *t_kernel;
     scaler->kernel = &scaler->kernel_storage;
-
-    if (!t_window) {
-        // fall back to the scaler's default window if available
-        t_window = mp_find_filter_window(t_kernel->window);
-    }
-    if (t_window)
-        scaler->kernel->w = *t_window;
-
-    for (int n = 0; n < 2; n++) {
-        if (!isnan(conf->kernel.params[n]))
-            scaler->kernel->f.params[n] = conf->kernel.params[n];
-        if (!isnan(conf->window.params[n]))
-            scaler->kernel->w.params[n] = conf->window.params[n];
-    }
-
-    if (conf->kernel.blur > 0.0)
-        scaler->kernel->f.blur = conf->kernel.blur;
-    if (conf->window.blur > 0.0)
-        scaler->kernel->w.blur = conf->window.blur;
-
-    if (conf->kernel.taper > 0.0)
-        scaler->kernel->f.taper = conf->kernel.taper;
-    if (conf->window.taper > 0.0)
-        scaler->kernel->w.taper = conf->window.taper;
-
-    if (scaler->kernel->f.resizable && conf->radius > 0.0)
-        scaler->kernel->f.radius = conf->radius;
-
-    scaler->kernel->clamp = conf->clamp;
     scaler->insufficient = !mp_init_filter(scaler->kernel, sizes, scale_factor);
 
     int size = scaler->kernel->size;
@@ -4122,7 +4121,6 @@ static void check_gl_features(struct gl_video *p)
                 },
             },
             .gamma = p->opts.gamma,
-            .gamma_auto = p->opts.gamma_auto,
             .pbo = p->opts.pbo,
             .fbo_format = p->opts.fbo_format,
             .background = p->opts.background,
@@ -4398,15 +4396,11 @@ void gl_video_configure_queue(struct gl_video *p, struct vo *vo)
     // Figure out an adequate size for the interpolation queue. The larger
     // the radius, the earlier we need to queue frames.
     if (p->opts.interpolation) {
-        const struct filter_kernel *kernel =
-            mp_find_filter_kernel(p->opts.scaler[SCALER_TSCALE].kernel.function);
-        if (kernel) {
-            // filter_scale wouldn't be correctly initialized were we to use it here.
-            // This is fine since we're always upsampling, but beware if downsampling
-            // is added!
-            double radius = kernel->f.radius;
-            radius = radius > 0 ? radius : p->opts.scaler[SCALER_TSCALE].radius;
-            queue_size += 1 + ceil(radius);
+        struct filter_kernel kernel;
+        if (get_filter_kernel(&p->opts.scaler[SCALER_TSCALE], &kernel)) {
+            // This must match the size used by gl_video_interpolate_frame
+            mp_init_filter(&kernel, tscale_sizes, 1);
+            queue_size += 1 + kernel.size / 2;
         } else {
             // Oversample/linear case
             queue_size += 2;
@@ -4446,15 +4440,6 @@ static int validate_target_gamut(struct mp_log *log, const m_option_t *opt,
 {
     struct pl_raw_primaries tmp;
     return mp_parse_raw_primaries(log, *value, &tmp);
-}
-
-void gl_video_set_ambient_lux(struct gl_video *p, double lux)
-{
-    if (p->opts.gamma_auto) {
-        p->opts.gamma = gl_video_scale_ambient_lux(16.0, 256.0, 1.0, 1.2, lux);
-        MP_TRACE(p, "ambient light changed: %f lux (gamma: %f)\n", lux,
-                 p->opts.gamma);
-    }
 }
 
 static void *gl_video_dr_alloc_buffer(struct gl_video *p, size_t size)
